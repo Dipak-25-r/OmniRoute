@@ -228,25 +228,73 @@ const PER_DAY_QUOTA_ID_RE = /perday/i;
 // negated class keep it linear on untrusted input (ReDoS rule).
 const PER_DAY_QUOTA_ID_TEXT_RE = /"quotaId"\s{0,8}:\s{0,8}"[^"]{0,200}perday/i;
 
-function detailsDailyQuotaIds(details: unknown): string[] {
-  const quotaIds: string[] = [];
-  for (const detail of Array.isArray(details) ? details : []) {
-    const detailRecord = objectRecord(detail);
-    if (!QUOTA_FAILURE_TYPE_RE.test(String(detailRecord["@type"] ?? ""))) continue;
-    const violations = detailRecord.violations;
-    for (const violation of Array.isArray(violations) ? violations : []) {
-      const quotaId = objectRecord(violation).quotaId;
-      if (typeof quotaId === "string" && PER_DAY_QUOTA_ID_RE.test(quotaId)) quotaIds.push(quotaId);
-    }
-  }
-  return quotaIds;
-}
-
 /**
  * The daily (`quotaId` ...PerDay...) quota ids a Google-shaped 429 body reports in its
  * `google.rpc.QuotaFailure` details. Accepts a parsed body or its JSON text; [] otherwise.
  */
 export function googleDailyQuotaIds(body: unknown): string[] {
+  return parseGoogleQuotaViolations(body)
+    .filter((violation) => violation.window === "per_day")
+    .map((violation) => violation.quotaId);
+}
+
+export type GoogleQuotaWindow = "per_minute" | "per_day" | "unknown";
+
+export type GoogleQuotaViolation = {
+  quotaId: string;
+  window: GoogleQuotaWindow;
+};
+
+// A quota id is a short provider identifier; anything longer is not one. Bound matches the
+// text fallback above and keeps the persisted call-log column predictable.
+const MAX_QUOTA_ID_LENGTH = 200;
+const MAX_QUOTA_VIOLATIONS = 8;
+const PER_MINUTE_QUOTA_ID_RE = /perminute/i;
+
+function quotaWindowForId(quotaId: string): GoogleQuotaWindow {
+  if (PER_DAY_QUOTA_ID_RE.test(quotaId)) return "per_day";
+  if (PER_MINUTE_QUOTA_ID_RE.test(quotaId)) return "per_minute";
+  return "unknown";
+}
+
+function parseQuotaViolation(violation: unknown): GoogleQuotaViolation | null {
+  const quotaId = objectRecord(violation).quotaId;
+  if (typeof quotaId !== "string" || quotaId.length === 0) return null;
+  if (quotaId.length > MAX_QUOTA_ID_LENGTH) return null;
+  return { quotaId, window: quotaWindowForId(quotaId) };
+}
+
+function quotaViolationsFromDetail(detail: unknown): GoogleQuotaViolation[] {
+  const detailRecord = objectRecord(detail);
+  if (!QUOTA_FAILURE_TYPE_RE.test(String(detailRecord["@type"] ?? ""))) return [];
+  const violations = detailRecord.violations;
+  if (!Array.isArray(violations)) return [];
+  return violations
+    .map(parseQuotaViolation)
+    .filter((entry): entry is GoogleQuotaViolation => entry !== null);
+}
+
+function detailsQuotaViolations(details: unknown): GoogleQuotaViolation[] {
+  if (!Array.isArray(details)) return [];
+  const all = details.flatMap(quotaViolationsFromDetail);
+  const capped = all.slice(0, MAX_QUOTA_VIOLATIONS);
+  // A per-day violation outlives its RetryInfo, so it must survive the output cap even when it
+  // arrives after MAX_QUOTA_VIOLATIONS per-minute entries (#21831 review).
+  if (capped.some((entry) => entry.window === "per_day")) return capped;
+  const overflowPerDay = all
+    .slice(MAX_QUOTA_VIOLATIONS)
+    .find((entry) => entry.window === "per_day");
+  if (overflowPerDay) capped[capped.length - 1] = overflowPerDay;
+  return capped;
+}
+
+/**
+ * Every `google.rpc.QuotaFailure` violation in a Google-shaped 429 body, with the window its
+ * `quotaId` names (#21831). Unlike {@link googleDailyQuotaIds} this keeps per-minute ids too,
+ * so the call-log row can tell a throttle apart from a daily exhaustion. Accepts a parsed body
+ * or its JSON text; [] for any other shape.
+ */
+export function parseGoogleQuotaViolations(body: unknown): GoogleQuotaViolation[] {
   let parsed = body;
   if (typeof body === "string") {
     try {
@@ -257,7 +305,7 @@ export function googleDailyQuotaIds(body: unknown): string[] {
   }
   if (!parsed || typeof parsed !== "object") return [];
   const root = objectRecord(parsed);
-  return detailsDailyQuotaIds(objectRecord(root.error).details ?? root.details);
+  return detailsQuotaViolations(objectRecord(root.error).details ?? root.details);
 }
 
 /**
